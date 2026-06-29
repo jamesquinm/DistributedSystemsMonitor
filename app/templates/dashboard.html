@@ -1,0 +1,346 @@
+{% extends 'base.html' %}
+{% block content %}
+<style>
+    .pill { display: inline-block; padding: 5px 10px; border-radius: 15px; font-size: 0.85em; font-weight: bold; margin: 2px; }
+    .pill-dl { background: #e3f2fd; color: #1565c0; }
+    .pill-ul { background: #f3e5f5; color: #7b1fa2; }
+    .pill-rd { background: #e8f5e9; color: #2e7d32; }
+    .pill-wr { background: #fff3e0; color: #e65100; }
+    .tab-btn { padding: 8px 15px; cursor: pointer; border: none; background: #eee; border-radius: 4px; margin-right: 5px; }
+    .tab-btn.active { background: #333; color: white; }
+    .gauge-wrapper { width: 100px; text-align: center; margin: 0 auto; }
+    .gauge-label { margin-top: -15px; font-weight: bold; font-size: 0.9em; }
+</style>
+
+<div class="dashboard-container" style="color: #333; padding: 20px;">
+    <div class="card" style="background: white; padding: 20px; margin-bottom: 20px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
+        <div style="display: flex; justify-content: space-between; align-items: center;">
+            <h3>6.1 Cluster Status Table</h3>
+            <div>
+                <form action="{{ url_for('main.toggle_role') }}" method="POST" style="display:inline; margin-right: 15px;">
+                    <button type="submit" style="padding: 5px 10px; background: #9c27b0; color: white; border: none; border-radius: 4px; cursor: pointer;">
+                        TA: Switch to {{ 'User' if current_user.type == 'Admin' else 'Admin' }} View
+                    </button>
+                </form>
+                <span class="pill" style="background: #e8f5e9; color: green;" id="badge-online">Online: 0</span>
+                <span class="pill" style="background: #ffebee; color: red;" id="badge-offline">Offline: 0</span>
+            </div>
+        </div>
+        <table style="width: 100%; border-collapse: collapse; margin-top: 10px;">
+            <thead style="border-bottom: 2px solid #eee;">
+                <tr>
+                    <th>Machine IP</th>
+                    <th>Status</th>
+                    <th>CPU %</th>
+                    <th>RAM %</th>
+                    <th>Net In/Out</th>
+                    <th>Disk I/O</th>
+                    <th>Last Seen</th>
+                </tr>
+            </thead>
+            <tbody id="cluster-table"></tbody>
+        </table>
+    </div>
+
+    <div class="charts-container" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px;">
+        
+        <div id="gauges-container" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 20px; grid-column: 1 / -1;"></div>
+
+        {% if current_user.type == 'Admin' %}
+        <div class="chart-card" style="background: white; padding: 20px; border-radius: 8px; grid-column: span 2;">
+                <div style="display: flex; justify-content: space-between; align-items: center;">
+                        <h3>6.3 Historical Trends</h3>
+                        <div>
+                                <button onclick="triggerCollection()" style="padding: 5px 10px; margin-right: 10px; background: #2196f3; color: white; border: none; border-radius: 4px; cursor: pointer;">
+                                        Force Data Pull
+                                </button>
+                                <select id="timeRange" onchange="updateDashboard()" style="padding: 5px; border-radius: 4px;">
+                                    <option value="1h">Last Hour</option>
+                                    <option value="6h">Last 6 Hours</option>
+                                    <option value="24h">Last 24 Hours</option>
+                                </select>
+                        </div>
+                </div>
+            
+            <div style="margin: 15px 0;">
+                <button class="tab-btn active" onclick="setTab('cpu')">CPU/Memory</button>
+                <button class="tab-btn" onclick="setTab('disk')">Disk I/O</button>
+                <button class="tab-btn" onclick="setTab('net')">Network</button>
+            </div>
+
+            <canvas id="historyChart" style="max-height: 250px;"></canvas>
+            
+            <div style="margin-top: 15px; display: flex; justify-content: space-between; font-size: 0.85em; color: #555; background: #fafafa; padding: 10px; border-radius: 4px;">
+                <span id="dt-cpu">User: 0% | Sys: 0% | Idle: 0%</span>
+                <span id="dt-mem">Used: 0 GiB | Free: 0 GiB | Cached: 0 GiB</span>
+            </div>
+        </div>
+        {% endif %}
+    </div>
+
+    {% if current_user.type == 'Admin' %}
+    <div class="card" style="background: white; padding: 20px; margin-top: 20px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
+        <h3>Cluster Load Comparison</h3>
+        <canvas id="clusterBarChart" style="max-height: 200px;"></canvas>
+    </div>
+    {% endif %}
+
+    <div class="tailscale-container" style="margin-top: 20px; padding: 20px; background: white; border-radius: 8px;">
+        <h3>Class Tailscale Network</h3>
+        <div style="word-wrap: break-word; white-space: normal; overflow-wrap: break-word; padding: 15px; background: #f8f9fa; border-radius: 5px; width: 100%;">
+            {{ tailscale_ips }}
+        </div>
+    </div>
+</div>
+
+<script src="{{ url_for('static', filename='js/chart.js') }}"></script>
+<script>
+    let historyChart, clusterBarChart;
+    let cpuGauges = {}; 
+    let memGauges = {};
+    let diskGauges = {};
+    let netGauges = {};
+    let currentTab = 'cpu';
+    let globalHistoryData = [];
+
+    function getColor(val) {
+        if (val >= 85) return '#f44336';
+        if (val >= 65) return '#ff9800';
+        return '#4caf50';
+    }
+
+    function createGauge(ctx) {
+        return new Chart(ctx, {
+            type: 'doughnut',
+            data: { datasets: [{ data: [0, 100], backgroundColor: ['#ccc', '#eee'], borderWidth: 0 }] },
+            options: { circumference: 180, rotation: 270, cutout: '75%', plugins: { tooltip: { enabled: false } }, animation: { duration: 500 } }
+        });
+    }
+
+    function setTab(tab) {
+        currentTab = tab;
+        document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
+        event.target.classList.add('active');
+        renderHistoryChart(globalHistoryData);
+    }
+
+    async function updateDashboard() {
+        try {
+            const timeRange = document.getElementById('timeRange') ? document.getElementById('timeRange').value : '1h';
+            const res = await fetch(`/api/metrics?range=${timeRange}`);
+            const data = await res.json();
+
+            const tableBody = document.getElementById('cluster-table');
+            tableBody.innerHTML = '';
+            
+            if (data.cluster) {
+                let online = 0, offline = 0;
+                data.cluster.forEach(machine => {
+                    const statusColor = machine.status === 'UP' ? 'green' : 'red';
+                    if(machine.status === 'UP') online++; else offline++;
+                    
+                    tableBody.innerHTML += `
+                        <tr>
+                            <td>${machine.ip}</td>
+                            <td><span style="color: ${statusColor};">●</span> ${machine.status}</td>
+                            <td><span style="color: ${getColor(machine.cpu)}; font-weight:bold;">${machine.cpu}%</span></td>
+                            <td><span style="color: ${getColor(machine.mem_percent)}; font-weight:bold;">${machine.mem_percent}%</span></td>
+                            <td>${machine.net_in}/${machine.net_out} kbps</td>
+                            <td>${machine.disk_read}/${machine.disk_write} KB/s</td>
+                            <td>${machine.timestamp}</td>
+                        </tr>`;
+                });
+                
+                document.getElementById('badge-online').innerText = `Online: ${online}`;
+                document.getElementById('badge-offline').innerText = `Offline: ${offline}`;
+
+                const gaugesContainer = document.getElementById('gauges-container');
+                
+                data.cluster.forEach(machine => {
+                    const safeIp = machine.ip.replace(/\./g, '-');
+                    let card = document.getElementById(`card-${safeIp}`);
+                    
+                    if (!card) {
+                        const cardHtml = `
+                            <div id="card-${safeIp}" class="chart-card" style="background: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
+                                <h4 style="margin-top: 0; border-bottom: 1px solid #eee; padding-bottom: 10px;">${machine.ip} <span id="card-status-${safeIp}" style="float: right; font-size: 0.8em;"></span></h4>
+                                <div id="card-content-${safeIp}">
+                                    <div style="display: flex; justify-content: space-around; align-items: center; margin-bottom: 10px;">
+                                        <div class="gauge-wrapper">
+                                            <canvas id="cpuGauge-${safeIp}"></canvas>
+                                            <div class="gauge-label">CPU: <span id="cpu-stat-${safeIp}">0</span>%</div>
+                                        </div>
+                                        <div class="gauge-wrapper">
+                                            <canvas id="memGauge-${safeIp}"></canvas>
+                                            <div class="gauge-label">RAM: <span id="mem-stat-${safeIp}">0</span>%</div>
+                                        </div>
+                                    </div>
+                                    <div style="display: flex; justify-content: space-around; align-items: center;">
+                                        <div class="gauge-wrapper">
+                                            <canvas id="diskGauge-${safeIp}"></canvas>
+                                            <div class="gauge-label" style="color: #ff9800;">DISK</div>
+                                        </div>
+                                        <div class="gauge-wrapper">
+                                            <canvas id="netGauge-${safeIp}"></canvas>
+                                            <div class="gauge-label" style="color: #00bcd4;">NET</div>
+                                        </div>
+                                    </div>
+                                    <div style="margin-top: 15px; text-align: center; font-size: 0.9em;">
+                                        <span id="stat-dl-${safeIp}" style="color: #00bcd4; font-weight: bold;">↓ 0 kbps</span> | 
+                                        <span id="stat-ul-${safeIp}" style="color: #e91e63; font-weight: bold;">↑ 0 kbps</span><br>
+                                        <span id="stat-rd-${safeIp}" style="color: #4caf50; font-weight: bold;">R 0 KB/s</span> | 
+                                        <span id="stat-wr-${safeIp}" style="color: #ff9800; font-weight: bold;">W 0 KB/s</span>
+                                    </div>
+                                </div>
+                            </div>
+                        `;
+                        gaugesContainer.insertAdjacentHTML('beforeend', cardHtml);
+                        
+                        cpuGauges[machine.ip] = createGauge(document.getElementById(`cpuGauge-${safeIp}`));
+                        memGauges[machine.ip] = createGauge(document.getElementById(`memGauge-${safeIp}`));
+                        diskGauges[machine.ip] = createGauge(document.getElementById(`diskGauge-${safeIp}`));
+                        netGauges[machine.ip] = createGauge(document.getElementById(`netGauge-${safeIp}`));
+                    }
+
+                    const statusBadge = document.getElementById(`card-status-${safeIp}`);
+                    const contentDiv = document.getElementById(`card-content-${safeIp}`);
+
+                    if (machine.status === 'DOWN') {
+                        statusBadge.innerHTML = `<span style="color: red;">● OFFLINE</span>`;
+                        contentDiv.style.opacity = '0.4';
+                        
+                        document.getElementById(`cpu-stat-${safeIp}`).innerText = 'Offline';
+                        document.getElementById(`mem-stat-${safeIp}`).innerText = 'Offline';
+                        
+                        [cpuGauges, memGauges, diskGauges, netGauges].forEach(gaugeGroup => {
+                            gaugeGroup[machine.ip].data.datasets[0].data = [0, 100];
+                            gaugeGroup[machine.ip].data.datasets[0].backgroundColor[0] = '#ccc';
+                            gaugeGroup[machine.ip].update();
+                        });
+                    } else {
+                        statusBadge.innerHTML = `<span style="color: green;">● ONLINE</span>`;
+                        contentDiv.style.opacity = '1';
+                        
+                        document.getElementById(`cpu-stat-${safeIp}`).innerText = machine.cpu;
+                        document.getElementById(`mem-stat-${safeIp}`).innerText = machine.mem_percent;
+                        
+                        document.getElementById(`stat-dl-${safeIp}`).innerText = `↓ ${machine.net_in} kbps`;
+                        document.getElementById(`stat-ul-${safeIp}`).innerText = `↑ ${machine.net_out} kbps`;
+                        document.getElementById(`stat-rd-${safeIp}`).innerText = `R ${machine.disk_read} KB/s`;
+                        document.getElementById(`stat-wr-${safeIp}`).innerText = `W ${machine.disk_write} KB/s`;
+
+                        cpuGauges[machine.ip].data.datasets[0].data = [machine.cpu, 100 - machine.cpu];
+                        cpuGauges[machine.ip].data.datasets[0].backgroundColor[0] = getColor(machine.cpu);
+                        
+                        memGauges[machine.ip].data.datasets[0].data = [machine.mem_percent, 100 - machine.mem_percent];
+                        memGauges[machine.ip].data.datasets[0].backgroundColor[0] = getColor(machine.mem_percent);
+
+                        // Better visual scaling for unbound metrics (safely handling null/zero values)
+                        const diskTotal = Math.abs(parseFloat(machine.disk_read) || 0) + Math.abs(parseFloat(machine.disk_write) || 0);
+                        const diskVis = Math.min((diskTotal / 5000) * 100, 100); // Scales up to 5000 KB/s
+                        diskGauges[machine.ip].data.datasets[0].data = [diskVis, 100 - diskVis];
+                        diskGauges[machine.ip].data.datasets[0].backgroundColor[0] = '#ff9800';
+
+                        const netTotal = Math.abs(parseFloat(machine.net_in) || 0) + Math.abs(parseFloat(machine.net_out) || 0);
+                        const netVis = Math.min((netTotal / 10000) * 100, 100); // Scales up to 10000 kbps
+                        netGauges[machine.ip].data.datasets[0].data = [netVis, 100 - netVis];
+                        netGauges[machine.ip].data.datasets[0].backgroundColor[0] = '#00bcd4';
+
+                        [cpuGauges, memGauges, diskGauges, netGauges].forEach(gaugeGroup => gaugeGroup[machine.ip].update());
+                    }
+                });
+            }
+
+            if (data.history && data.history.length > 0) {
+                globalHistoryData = data.history;
+                renderHistoryChart(data.history);
+                renderBarChart(data.comparison);
+                
+                if (data.details) {
+                    document.getElementById('dt-cpu').innerText = `CPU -> User: ${data.details.cpu_user}% | Sys: ${data.details.cpu_system}% | Idle: ${data.details.cpu_idle}%`;
+                    document.getElementById('dt-mem').innerText = `RAM -> Used: ${data.details.mem_used} GiB | Free: ${data.details.mem_free} GiB | Cached: ${data.details.mem_cached} GiB`;
+                }
+            }
+        } catch (err) {
+            console.error("Dashboard fetch error:", err);
+        }
+    }
+
+    function renderHistoryChart(history) {
+        const ctx = document.getElementById('historyChart').getContext('2d');
+        const labels = history.map(h => h.time);
+        
+        let datasets = [];
+        if (currentTab === 'cpu') {
+            datasets = [
+                { label: 'CPU %', data: history.map(h => h.cpu), borderColor: '#2196f3', tension: 0.1 },
+                { label: 'RAM %', data: history.map(h => h.mem), borderColor: '#9c27b0', tension: 0.1 }
+            ];
+        } else if (currentTab === 'disk') {
+            datasets = [
+                { label: 'Read (KB/s)', data: history.map(h => h.disk_r), borderColor: '#4caf50', tension: 0.1 },
+                { label: 'Write (KB/s)', data: history.map(h => h.disk_w), borderColor: '#ff9800', tension: 0.1 }
+            ];
+        } else if (currentTab === 'net') {
+            datasets = [
+                { label: 'In (kbps)', data: history.map(h => h.net_in), borderColor: '#00bcd4', tension: 0.1 },
+                { label: 'Out (kbps)', data: history.map(h => h.net_out), borderColor: '#e91e63', tension: 0.1 }
+            ];
+        }
+
+        if (historyChart) {
+            historyChart.data.labels = labels;
+            historyChart.data.datasets = datasets;
+            historyChart.update();
+        } else {
+            historyChart = new Chart(ctx, { type: 'line', data: { labels: labels, datasets: datasets } });
+        }
+    }
+
+    function renderBarChart(comp) {
+        if (!comp) return;
+        const ctx = document.getElementById('clusterBarChart').getContext('2d');
+        if (clusterBarChart) {
+            clusterBarChart.data.labels = comp.ips;
+            clusterBarChart.data.datasets[0].data = comp.cpu;
+            clusterBarChart.data.datasets[1].data = comp.mem;
+            clusterBarChart.update();
+        } else {
+            clusterBarChart = new Chart(ctx, {
+                type: 'bar',
+                data: {
+                    labels: comp.ips,
+                    datasets: [
+                        { label: 'Current CPU %', data: comp.cpu, backgroundColor: '#2196f3' },
+                        { label: 'Current RAM %', data: comp.mem, backgroundColor: '#9c27b0' }
+                    ]
+                }
+            });
+        }
+    }
+
+    setInterval(updateDashboard, 15000); 
+    updateDashboard(); 
+
+async function triggerCollection() {
+    try {
+        const btn = event.target;
+        btn.innerText = "Pulling Data...";
+        btn.disabled = true;
+        
+        const res = await fetch('/api/trigger-collection', { method: 'POST' });
+        if(res.ok) {
+            updateDashboard();
+        } else {
+            alert("Unauthorized or failed to trigger.");
+        }
+        
+        btn.innerText = "Force Data Pull";
+        btn.disabled = false;
+    } catch(err) {
+        console.error(err);
+        alert("Error triggering collection");
+    }
+}
+</script>
+{% endblock %}

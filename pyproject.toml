@@ -1,0 +1,32 @@
+[project]
+name = "resource-radar"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "apscheduler>=3.11.2",
+    "authlib>=1.5.1",
+    "flask-admin>=1.6.1",
+    "flask-login>=0.6.3",
+    "flask-migrate>=4.1.0",
+    "flask-sqlalchemy>=3.1.1",
+    "flask>=3.1.0",
+    "gunicorn>=25.3.0",
+    "pytest>=9.0.3",
+    "pytest-cov>=7.1.0",
+    "python-dotenv>=1.0.1",
+    "requests>=2.32.3",
+    "pylint>=4.0.5",
+]
+[tool.pylint.messages_control]
+disable = [
+    "trailing-whitespace",
+    "line-too-long",
+    "missing-module-docstring",
+    "missing-function-docstring",
+    "wrong-import-order",
+    "ungrouped-imports",
+    "too-few-public-methods",
+    "import-outside-toplevel"
+]
